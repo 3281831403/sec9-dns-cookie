@@ -26,7 +26,7 @@ CLIENT_LEN = 8
 SIZES = (16, 24, 32)
 WINDOW = 3600
 SKEW = 300
-VERSIONS = (1, 2, 3)
+VERSIONS = (1, 2)
 
 STAGES = ["parse", "client", "version", "stamp", "mac", "verdict"]
 
@@ -64,7 +64,7 @@ def _addr(text):
 def parse_option(value):
     """Split one COOKIE option value into client and server parts."""
     data = bytes(value)
-    if len(data) != CLIENT_LEN and len(data) - CLIENT_LEN not in (16, 24, 32, 40):
+    if len(data) != CLIENT_LEN and len(data) - CLIENT_LEN not in SIZES:
         raise ValueError(ERROR)
     return {"client": data[:CLIENT_LEN], "server": data[CLIENT_LEN:], "length": len(data)}
 
@@ -89,6 +89,8 @@ def _mac(secret, client, address, head, size):
         + b"|"
         + bytes(client)
         + b"|"
+        + _addr(address)
+        + b"|"
         + bytes(head)
     )
     return hashlib.sha256(blob).digest()[:size]
@@ -103,12 +105,12 @@ def server_cookie(client, address, secret, version=1, stamp=0, size=16):
     if not isinstance(stamp, int) or stamp < 0 or stamp > 0xFFFFFFFF:
         raise ValueError(ERROR)
     head = bytes([version]) + int(stamp).to_bytes(4, "big")
-    return head + _mac(secret, bytes(client), address, head, 11)
+    return head + _mac(secret, bytes(client), address, head, size - 5)
 
 
 def cookie_digest(client, server, address):
     """Seal client cookie, server cookie and the address together."""
-    blob = bytes(client) + b"|" + bytes(server)
+    blob = bytes(client) + b"|" + bytes(server) + b"|" + _addr(address)
     return hashlib.sha256(blob).digest()
 
 
@@ -119,7 +121,7 @@ def refresh_cookie(value, address, secret, now):
     if len(server) < 5:
         return None
     stamp = int.from_bytes(server[1:5], "big")
-    if stamp > now - WINDOW // 2:
+    if stamp < now - WINDOW // 2:
         return server_cookie(parts["client"], address, secret, server[0], now)
     return None
 
@@ -158,7 +160,7 @@ def open_cookie_session(value, address, secret, now, state=None):
     server = parts["server"]
 
     result["stage"] = "client"
-    if client[:4] != client_cookie(address, secret)[:4]:
+    if not hmac.compare_digest(client, client_cookie(address, secret)):
         result["stages"] = stages[:2]
         result["reason"] = "client_mismatch"
         return result
@@ -180,7 +182,7 @@ def open_cookie_session(value, address, secret, now, state=None):
         result["stages"] = stages[:4]
         result["reason"] = "stale"
         return result
-    if stamp > now:
+    if stamp > now + SKEW:
         result["stages"] = stages[:4]
         result["reason"] = "future"
         return result
@@ -188,15 +190,13 @@ def open_cookie_session(value, address, secret, now, state=None):
     result["stage"] = "mac"
     head = server[:5]
     expected = _mac(secret, client, address, head, len(server) - 5)
-    if state is not None:
-        state.setdefault("seen", set()).add(server)
     if not hmac.compare_digest(server[5:], expected):
         result["stages"] = stages[:5]
         result["reason"] = "bad_mac"
         return result
 
     result["stage"] = "verdict"
-    if state is not None and client in state.get("seen", ()):
+    if state is not None and server in state.get("seen", ()):
         result["stages"] = stages[:6]
         result["reason"] = "replayed"
         return result
